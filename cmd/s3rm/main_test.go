@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/snonux/s3tools/internal"
+	"git.buetow.org/s3tools/internal"
 )
 
 type errorWriter struct{}

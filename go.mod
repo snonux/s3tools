@@ -1,4 +1,4 @@
-module github.com/snonux/s3tools
+module git.buetow.org/s3tools
 
 go 1.26.0
 
