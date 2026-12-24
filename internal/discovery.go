@@ -82,7 +82,8 @@ func InventoryPrefixWithProgress(ctx context.Context, client ObjectLister, bucke
 	return inventory, nil
 }
 
-// walkPrefixInventory visits one listing page at a time without retaining prior pages.
+// walkPrefixInventory visits one listing page at a time. Of prior pages it
+// retains only the cursors, so it can reject a listing that repeats itself.
 func walkPrefixInventory(ctx context.Context, client ObjectLister, bucket, prefix string, versioning Versioning, exclusions []string, visit func(Inventory) error) error {
 	if err := validatePrefix(prefix); err != nil {
 		return err
@@ -112,6 +113,7 @@ func IsExcluded(key string, exclusions []string) bool {
 
 func discoverVersionedPrefixes(ctx context.Context, client ObjectLister, bucket string, exclusions []string, onPage func(DiscoveryProgress)) ([]string, error) {
 	prefixes := make(map[string]struct{})
+	cursors := cursorHistory{}
 	pages := 0
 	var keyMarker, versionMarker *string
 	for {
@@ -148,11 +150,15 @@ func discoverVersionedPrefixes(ctx context.Context, client ObjectLister, bucket 
 			return nil, fmt.Errorf("list versioned prefixes in %q: truncated response has no markers", bucket)
 		}
 		keyMarker, versionMarker = result.NextKeyMarker, result.NextVersionIdMarker
+		if !cursors.advance(listingCursor{marker: *keyMarker, versionID: *versionMarker}) {
+			return nil, fmt.Errorf("list versioned prefixes in %q: truncated response has non-advancing markers %q, %q", bucket, *keyMarker, *versionMarker)
+		}
 	}
 }
 
 func discoverUnversionedPrefixes(ctx context.Context, client ObjectLister, bucket string, exclusions []string, onPage func(DiscoveryProgress)) ([]string, error) {
 	prefixes := make(map[string]struct{})
+	cursors := cursorHistory{}
 	pages := 0
 	var continuationToken *string
 	for {
@@ -186,10 +192,14 @@ func discoverUnversionedPrefixes(ctx context.Context, client ObjectLister, bucke
 			return nil, fmt.Errorf("list prefixes in %q: truncated response has no continuation token", bucket)
 		}
 		continuationToken = result.NextContinuationToken
+		if !cursors.advance(listingCursor{marker: *continuationToken}) {
+			return nil, fmt.Errorf("list prefixes in %q: truncated response has non-advancing continuation token %q", bucket, *continuationToken)
+		}
 	}
 }
 
 func walkVersions(ctx context.Context, client ObjectLister, bucket, prefix string, exclusions []string, visit func(Inventory) error) error {
+	cursors := cursorHistory{}
 	var keyMarker, versionMarker *string
 	for {
 		if err := ctx.Err(); err != nil {
@@ -228,10 +238,14 @@ func walkVersions(ctx context.Context, client ObjectLister, bucket, prefix strin
 			return fmt.Errorf("list versions below %q: truncated response has no markers", prefix)
 		}
 		keyMarker, versionMarker = result.NextKeyMarker, result.NextVersionIdMarker
+		if !cursors.advance(listingCursor{marker: *keyMarker, versionID: *versionMarker}) {
+			return fmt.Errorf("list versions below %q: truncated response has non-advancing markers %q, %q", prefix, *keyMarker, *versionMarker)
+		}
 	}
 }
 
 func walkObjects(ctx context.Context, client ObjectLister, bucket, prefix string, exclusions []string, visit func(Inventory) error) error {
+	cursors := cursorHistory{}
 	var continuationToken *string
 	for {
 		if err := ctx.Err(); err != nil {
@@ -264,7 +278,34 @@ func walkObjects(ctx context.Context, client ObjectLister, bucket, prefix string
 			return fmt.Errorf("list objects below %q: truncated response has no continuation token", prefix)
 		}
 		continuationToken = result.NextContinuationToken
+		if !cursors.advance(listingCursor{marker: *continuationToken}) {
+			return fmt.Errorf("list objects below %q: truncated response has non-advancing continuation token %q", prefix, *continuationToken)
+		}
 	}
+}
+
+// listingCursor is where a truncated listing resumes: the ListObjectsV2
+// continuation token, or the ListObjectVersions key and version ID marker pair.
+type listingCursor struct {
+	marker    string
+	versionID string
+}
+
+// cursorHistory holds every cursor that one listing has resumed from.
+type cursorHistory map[listingCursor]struct{}
+
+// advance records next and reports whether it moves the listing forward. A
+// cursor used before leads back to pages that are already counted, and a service
+// that keeps returning it would never end the listing. Checking all earlier
+// cursors, not only the latest, also catches a service that alternates between
+// several; it costs one small entry per page of up to 1,000 keys. An empty cursor
+// would restart the listing from the beginning.
+func (history cursorHistory) advance(next listingCursor) bool {
+	if _, used := history[next]; used || next == (listingCursor{}) {
+		return false
+	}
+	history[next] = struct{}{}
+	return true
 }
 
 func addEntry(inventory *Inventory, entry ObjectEntry) {

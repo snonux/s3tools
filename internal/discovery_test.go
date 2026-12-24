@@ -3,7 +3,10 @@ package internal
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -145,6 +148,80 @@ func TestInventoryPrefixReportsCompletedPagesAndStopsOnError(t *testing.T) {
 		updates = append(updates, progress)
 	}); err == nil || len(updates) != 0 {
 		t.Fatalf("error = %v, updates = %#v", err, updates)
+	}
+}
+
+// cursorPage describes one truncated fake page: its ListObjectsV2 token, and the
+// ListObjectVersions markers, which also name the page's only object.
+type cursorPage struct{ token, key, version string }
+
+// cursorLister serves one 5-byte object per page. The final empty page lets a
+// listing that follows a repeated cursor finish with double-counted objects
+// instead of hanging the test.
+func cursorLister(pages []cursorPage) *fakeObjectLister {
+	client := &fakeObjectLister{}
+	for _, page := range pages {
+		client.objectPages = append(client.objectPages, &s3.ListObjectsV2Output{
+			IsTruncated: aws.Bool(true), NextContinuationToken: aws.String(page.token),
+			Contents: []types.Object{{Key: aws.String(page.key), Size: aws.Int64(5)}},
+		})
+		client.versionPages = append(client.versionPages, &s3.ListObjectVersionsOutput{
+			IsTruncated: aws.Bool(true), NextKeyMarker: aws.String(page.key), NextVersionIdMarker: aws.String(page.version),
+			Versions: []types.ObjectVersion{{Key: aws.String(page.key), VersionId: aws.String(page.version), Size: aws.Int64(5)}},
+		})
+	}
+	client.objectPages = append(client.objectPages, &s3.ListObjectsV2Output{})
+	client.versionPages = append(client.versionPages, &s3.ListObjectVersionsOutput{})
+	return client
+}
+
+func TestListingsRejectNonAdvancingCursors(t *testing.T) {
+	ctx := context.Background()
+	listings := map[string]func(ObjectLister, Versioning) (any, error){
+		"discovery": func(client ObjectLister, versioning Versioning) (any, error) {
+			return DiscoverPrefixes(ctx, client, "bucket", versioning, nil)
+		},
+		"inventory": func(client ObjectLister, versioning Versioning) (any, error) {
+			return InventoryPrefix(ctx, client, "bucket", "p/", versioning, nil)
+		},
+		"dry-run": func(client ObjectLister, versioning Versioning) (any, error) {
+			var report strings.Builder
+			err := dryRunSelectedPrefixes(ctx, client, "bucket", []string{"p/"}, versioning, nil, &report, NewProgressRenderer(io.Discard, false))
+			return report.String(), err
+		},
+	}
+	sequences := map[string][]cursorPage{
+		"repeated": {{"first", "p/a", "v1"}, {"first", "p/a", "v1"}},
+		"cycling":  {{"first", "p/a", "v1"}, {"second", "p/b", "v1"}, {"first", "p/a", "v1"}},
+		"empty":    {{}},
+	}
+	for operation, list := range listings {
+		for sequence, pages := range sequences {
+			for _, versioning := range []Versioning{Unversioned, Versioned} {
+				t.Run(fmt.Sprintf("%s/%s/versioned=%t", operation, sequence, versioning == Versioned), func(t *testing.T) {
+					client := cursorLister(pages)
+					got, err := list(client, versioning)
+					calls := len(client.objectCalls) + len(client.versionCalls)
+					if err == nil || !strings.Contains(err.Error(), "non-advancing") || calls != len(pages) {
+						t.Fatalf("result = %+v after %d calls, error = %v; want non-advancing cursor rejected after %d calls", got, calls, err, len(pages))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestListingsFollowAdvancingCursors(t *testing.T) {
+	// Either marker may stay the same between pages as long as the pair is new.
+	pages := []cursorPage{{"first", "p/a", "v2"}, {"second", "p/a", "v1"}, {"third", "p/b", "v1"}}
+	for _, versioning := range []Versioning{Unversioned, Versioned} {
+		if _, err := DiscoverPrefixes(context.Background(), cursorLister(pages), "bucket", versioning, nil); err != nil {
+			t.Errorf("versioned = %t: discovery error = %v", versioning == Versioned, err)
+		}
+		inventory, err := InventoryPrefix(context.Background(), cursorLister(pages), "bucket", "p/", versioning, nil)
+		if err != nil || len(inventory.Entries) != 3 || inventory.Bytes != 15 {
+			t.Errorf("versioned = %t: inventory = %+v, error = %v", versioning == Versioned, inventory, err)
+		}
 	}
 }
 
