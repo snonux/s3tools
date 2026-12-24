@@ -2,4 +2,4 @@
 package internal
 
 // Version is the s3rm release version.
-const Version = "0.2.0"
+const Version = "0.2.1"
